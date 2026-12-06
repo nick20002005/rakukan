@@ -2384,6 +2384,14 @@ mod tests {
     }
 
     #[test]
+    fn stable_head_drops_kana_pulled_into_cut_word() {
+        // 2026-12-06: `…をへいこ` の途中変換 `へ行こ` が `並行する` を却下していた。
+        let head = stable_confirmed_head("検証とブラッシュアップをへ行こ");
+        assert_eq!(head, "検証とブラッシュアップを");
+        assert!("検証とブラッシュアップを並行する".starts_with(head));
+    }
+
+    #[test]
     fn stable_head_of_single_run_is_empty() {
         assert_eq!(stable_confirmed_head("変換"), "");
         assert_eq!(stable_confirmed_head(""), "");
@@ -2642,7 +2650,19 @@ fn stable_confirmed_head(confirmed: &str) -> &str {
     }
     let (rest, kind, n) = strip_last_run(confirmed);
     if kind == Some(HeadRunKind::Hiragana) && n == 1 {
-        strip_last_run(rest).0
+        // 🔴 途中変換は語の頭のかなを手前に巻き込むことがある。
+        //    `…をへいこ` → `…をへ行こ`（正しくは `…を並行する`）。`行こ` を外しても
+        //    `へ` が残り、正しい追いつき結果を却下していた（2026-12-06）。
+        //    漢字・カタカナの run を外した後の末尾かなは、もう 1 文字外す。
+        let (rest2, kind2, _) = strip_last_run(rest);
+        if matches!(kind2, Some(HeadRunKind::Kanji | HeadRunKind::Katakana))
+            && let Some(last) = rest2.chars().next_back()
+            && head_run_kind(last) == HeadRunKind::Hiragana
+        {
+            &rest2[..rest2.len() - last.len_utf8()]
+        } else {
+            rest2
+        }
     } else {
         rest
     }
