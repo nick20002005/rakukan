@@ -857,6 +857,24 @@ impl DictStore {
             .collect()
     }
 
+    /// `prefix` で始まる読みのうち、mozc 通常語として表記 `surface` を持つ読みを返す。
+    /// 走査する読みの数は `max_scan` で打ち切る。
+    pub fn dict_readings_with_surface(
+        &self,
+        prefix: &str,
+        surface: &str,
+        max_scan: usize,
+    ) -> Vec<String> {
+        let Some(mozc) = self.inner.mozc.as_ref() else {
+            return vec![];
+        };
+        mozc.readings_with_surface(prefix, surface, max_scan)
+            .into_iter()
+            .filter(|(_, cost)| cost_band::classify(*cost) == cost_band::Class::Normal)
+            .map(|(reading, _)| reading)
+            .collect()
+    }
+
     /// ひらがな読みの mozc 通常語のうち cost 最小の `(表記, cost)`。
     pub fn best_dict_entry(&self, reading: &str) -> Option<(String, u16)> {
         let mozc = self.inner.mozc.as_ref()?;

@@ -138,6 +138,63 @@ impl MozcDict {
         results
     }
 
+    /// `prefix` で始まる読みのうち、表記 `surface` を持つものを `(読み, cost)` で返す。
+    ///
+    /// 読みの索引は辞書順なので、`prefix` の下限から前方一致が切れるまで走査する。
+    /// 走査する読みの数は `max_scan` で打ち切る（短い prefix で全件を舐めないため）。
+    pub fn readings_with_surface(
+        &self,
+        prefix: &str,
+        surface: &str,
+        max_scan: usize,
+    ) -> Vec<(String, u16)> {
+        let mut out = Vec::new();
+        if prefix.is_empty() || surface.is_empty() {
+            return out;
+        }
+        let want = surface.as_bytes();
+        let n = self.n_readings as usize;
+        // lower bound: 最初に reading >= prefix となる位置
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.reading_at(mid) {
+                Some(r) if r < prefix => lo = mid + 1,
+                _ => hi = mid,
+            }
+        }
+        for idx in lo..n.min(lo.saturating_add(max_scan)) {
+            let Some(reading) = self.reading_at(idx) else {
+                break;
+            };
+            if !reading.starts_with(prefix) {
+                break;
+            }
+            let (entries_start, n_tokens) = self.index_entry(idx);
+            for i in 0..n_tokens as usize {
+                let record_off =
+                    self.entries_off + (entries_start as usize + i) * ENTRY_RECORD_SIZE;
+                let surface_off = u32_le(&self.mmap, record_off) as usize;
+                let surface_len = u16_le(&self.mmap, record_off + 4) as usize;
+                if surface_len != want.len() {
+                    continue;
+                }
+                let start = self.surface_heap_off + surface_off;
+                let end = start + surface_len;
+                if end > self.mmap.len() {
+                    break;
+                }
+                if &self.mmap[start..end] == want {
+                    let cost = u16_le(&self.mmap, record_off + 6);
+                    out.push((reading.to_string(), cost));
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     /// ユニーク読み数
     pub fn n_readings(&self) -> usize {
         self.n_readings as usize

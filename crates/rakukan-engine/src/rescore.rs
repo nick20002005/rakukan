@@ -378,22 +378,131 @@ fn run_weight(store: &DictStore, reading: &str, surface: &str) -> Option<f64> {
 /// それは全候補に等しく効くので相対比較は壊れない。
 pub fn dict_agreement_score(store: &DictStore, reading: &str, surface: &str) -> Option<f64> {
     let runs = align(reading, surface)?;
+    let r: Vec<char> = reading.chars().collect();
+    let mut pos = 0usize;
     let mut total = 0.0;
-    for run in runs {
+    for (idx, run) in runs.iter().enumerate() {
+        let n = run.reading.chars().count();
+        pos += n;
         if !matches!(run.kind, RunKind::Kanji | RunKind::Katakana) {
             continue;
         }
-        let n = run.reading.chars().count();
+        // 漢字 1 文字に読みは最低 1 文字。`乃木坂` に `の` だけが当たるような
+        // 割り当ては、表層が読みを食い違えている（読みに無い文字を足している）。
+        // ただし align は次のアンカーを最初の出現で取るので、そのアンカーが読みの
+        // 先にもう一度現れるなら割り当てのほうが怪しい（`一応持ち込んで` の `ち` が
+        // `いち` に当たって `一応持` = `い` になる）。そのときは減点しない。
+        let kanji_chars = run.surface.chars().count();
+        if run.kind == RunKind::Kanji
+            && n < kanji_chars
+            && run.surface.chars().all(is_kanji)
+        {
+            let ambiguous = runs
+                .get(idx + 1)
+                .and_then(|next| anchor_text(next.kind, &next.surface))
+                .map(|a| {
+                    let needle: Vec<char> = a.chars().collect();
+                    find_chars(&r, pos + 1, &needle).is_some()
+                })
+                .unwrap_or(false);
+            if !ambiguous {
+                total -=
+                    MISREAD_PENALTY_WEIGHT * WEIGHT_DICT * (kanji_chars * kanji_chars) as f64;
+            }
+            continue;
+        }
         if n < MIN_RUN_READING_CHARS {
             continue;
         }
         if let Some(w) = run_weight(store, &run.reading, &run.surface) {
             total += w * (n * n) as f64;
         } else if run.kind == RunKind::Kanji {
-            total += kanji_compound_score(store, &run.reading, &run.surface);
+            let next = r.get(pos).copied();
+            if let Some(penalty) = misread_penalty(store, &run.reading, &run.surface, next) {
+                total -= penalty;
+            } else {
+                total += kanji_compound_score(store, &run.reading, &run.surface);
+            }
         }
     }
     Some(total)
+}
+
+/// 読み違いの判定で走査する辞書の読みの上限。
+const MISREAD_MAX_SCAN: usize = 2000;
+
+/// 読み違いと判定した漢字 run の減点の係数（辞書語の読み長の二乗に掛ける）。
+///
+/// 一致した語の加点（係数 1）より重くして、読み違いを含む候補が
+/// `promote_dict_agreeing` の `min_gain` を越えて確実に追い越されるようにする。
+const MISREAD_PENALTY_WEIGHT: f64 = 2.0;
+
+/// 濁点・半濁点と小書きを外した、読みの比較用の形。
+fn loose_kana(c: char) -> char {
+    const FROM: &str = "がぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽぁぃぅぇぉっゃゅょゎ";
+    const TO: &str = "かきくけこさしすせそたちつてとはひふへほはひふへほあいうえおつやゆよわ";
+    match FROM.chars().position(|f| f == c) {
+        Some(i) => TO.chars().nth(i).unwrap_or(c),
+        None => c,
+    }
+}
+
+/// 2 つの読みの編集距離が 1 か（挿入・削除・置換のどれか 1 回）。
+fn edit_distance_is_one(a: &[char], b: &[char]) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    match long.len() - short.len() {
+        0 => short.iter().zip(long).filter(|(x, y)| x != y).count() == 1,
+        1 => {
+            let head = short.iter().zip(long).take_while(|(x, y)| x == y).count();
+            short[head..] == long[head + 1..]
+        }
+        _ => false,
+    }
+}
+
+/// LLM が「読みが 1 文字違う辞書語」を書いた漢字 run を見つけ、減点幅を返す。
+///
+/// 実例（2026-12-07）: `すこしのぎざぎざ` が `少し乃木坂ぎざ` になった。`乃木坂` は
+/// 辞書では `のぎざか` で、割り戻した読み `のぎざ` には `か` が無い。この run は
+/// 辞書に丸ごとは当たらないので従来は `乃木`（のぎ）の分だけ加点され、正しい
+/// `少しのギザギザを直す` との差が `min_gain` に届かず LLM の並びのまま残っていた。
+///
+/// 判定は「表層が辞書に別の読みで載っていて、その読みと割り戻した読みの
+/// 編集距離が 1」のときだけ。濁点・小書きの違い（連濁など）は読み違いとしない。
+/// 読みの先頭 n-1 文字で前方一致を引くので、拾えるのは末尾付近の食い違いまで。
+fn misread_penalty(
+    store: &DictStore,
+    reading: &str,
+    surface: &str,
+    next: Option<char>,
+) -> Option<f64> {
+    let r: Vec<char> = reading.chars().collect();
+    if r.len() < 3 || surface.chars().count() < 2 || !surface.chars().all(is_kanji) {
+        return None;
+    }
+    let prefix: String = r[..r.len() - 1].iter().collect();
+    let r_loose: Vec<char> = r.iter().map(|&c| loose_kana(c)).collect();
+    let hit = store
+        .dict_readings_with_surface(&prefix, surface, MISREAD_MAX_SCAN)
+        .into_iter()
+        .find(|dict_reading| {
+            let d: Vec<char> = dict_reading.chars().collect();
+            let d_loose: Vec<char> = d.iter().map(|&c| loose_kana(c)).collect();
+            // 送り仮名（`先払` に `さきばら`、辞書は `さきばらい` で次の読みが `い`）は
+            // 読みの続きに辞書の残りがあるだけなので読み違いではない。
+            let okurigana = d.len() == r.len() + 1
+                && d.starts_with(&r)
+                && next == d.last().copied();
+            !okurigana && d_loose != r_loose && edit_distance_is_one(&d, &r)
+        })?;
+    let n = hit.chars().count();
+    tracing::debug!(
+        reading = %reading,
+        surface = %surface,
+        dict_reading = %hit,
+        "rescore: misread kanji run"
+    );
+    Some(MISREAD_PENALTY_WEIGHT * WEIGHT_DICT * (n * n) as f64)
 }
 
 /// 漢字 1 文字あたりの読みの最大長。辞書に無い漢字を読み飛ばす幅に使う。
@@ -2463,5 +2572,182 @@ surfaces = ["書き", "描き", "下記", "買き"]
         let (got, rewrite) = apply_learned_runs(&store, "はがいたい", cands.clone());
         assert!(rewrite.is_none());
         assert_eq!(got, cands);
+    }
+}
+
+#[cfg(test)]
+mod misread_tests {
+    use super::*;
+
+    fn write_dict(path: &std::path::Path, entries: &[(&str, &str)]) {
+        // entries は読みの辞書順・1 読み 1 表記
+        let mut reading_heap: Vec<u8> = Vec::new();
+        let mut surface_heap: Vec<u8> = Vec::new();
+        let mut index: Vec<u8> = Vec::new();
+        let mut records: Vec<u8> = Vec::new();
+        for (i, (r, s)) in entries.iter().enumerate() {
+            index.extend((reading_heap.len() as u32).to_le_bytes());
+            index.extend((r.len() as u16).to_le_bytes());
+            index.extend((i as u32).to_le_bytes());
+            index.extend(1u16.to_le_bytes());
+            reading_heap.extend(r.as_bytes());
+            records.extend((surface_heap.len() as u32).to_le_bytes());
+            records.extend((s.len() as u16).to_le_bytes());
+            records.extend(100u16.to_le_bytes());
+            surface_heap.extend(s.as_bytes());
+        }
+        let mut data = b"RKND".to_vec();
+        for n in [1u32, entries.len() as u32, entries.len() as u32] {
+            data.extend(n.to_le_bytes());
+        }
+        data.extend(index);
+        data.extend(reading_heap);
+        data.extend(records);
+        data.extend(surface_heap);
+        std::fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn edit_distance_one() {
+        let c = |s: &str| s.chars().collect::<Vec<_>>();
+        assert!(edit_distance_is_one(&c("のぎざか"), &c("のぎざ")));
+        assert!(edit_distance_is_one(&c("のぎさ"), &c("のぎざ")));
+        assert!(!edit_distance_is_one(&c("のぎざ"), &c("のぎざ")));
+        assert!(!edit_distance_is_one(&c("のぎざかか"), &c("のぎざ")));
+    }
+
+    #[test]
+    fn penalizes_dictionary_word_with_other_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.dict");
+        write_dict(
+            &path,
+            &[("ぎざぎざ", "ギザギザ"), ("のぎ", "乃木"), ("のぎざか", "乃木坂")],
+        );
+        let store = DictStore::load(None, Some(&path), None).unwrap();
+        assert!(misread_penalty(&store, "のぎざ", "乃木坂", Some('ぎ')).is_some());
+        // 読みが辞書どおりなら減点しない（そもそも run_weight で当たる）
+        assert!(misread_penalty(&store, "のぎざか", "乃木坂", None).is_none());
+        let out = promote_dict_agreeing(
+            &store,
+            "すこしのぎざぎざをなおす",
+            vec!["少し乃木坂ぎざを直す".into(), "少しのギザギザを直す".into()],
+            1,
+            24.0,
+        );
+        assert_eq!(out[0], "少しのギザギザを直す");
+    }
+
+    #[test]
+    fn voicing_difference_is_not_misread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.dict");
+        write_dict(&path, &[("ほんたな", "本棚")]);
+        let store = DictStore::load(None, Some(&path), None).unwrap();
+        assert!(misread_penalty(&store, "ほんだな", "本棚", None).is_none());
+    }
+
+    /// 実辞書（`RAKUKAN_DICT` で rakukan.dict のパスを渡す。既定は
+    /// `%LOCALAPPDATA%\rakukan\dict\rakukan.dict`）。
+    fn real_store() -> DictStore {
+        let path = std::env::var("RAKUKAN_DICT").unwrap_or_else(|_| {
+            format!(
+                r"{}\rakukan\dict\rakukan.dict",
+                std::env::var("LOCALAPPDATA").unwrap_or_default()
+            )
+        });
+        DictStore::load(None, Some(std::path::Path::new(&path)), None).unwrap()
+    }
+
+    /// 実辞書で今回の取り違えが直ること。
+    #[test]
+    #[ignore]
+    fn probe_real_nogizaka() {
+        let store = real_store();
+        for (reading, cands) in [
+            (
+                "すこしのぎざぎざをなおす",
+                vec![
+                    "少し乃木坂ぎざを直す", "少し乃木坂ギザギザを直す", "少しノギザギザを直す",
+                    "少し乃木坂ぎざを治す", "少し乃木坂ぎざをなおす", "少しのギザギザを直す",
+                    "少し野ぎざぎざを直す", "少しノギザギザを直ス",
+                ],
+            ),
+            (
+                "わきはしょうめんからのすこしのぎざぎざをなおす",
+                vec![
+                    "脇は正面からの少し乃木坂ぎざを直す",
+                    "脇は正面からの少しノギザギザを直す",
+                    "脇は正面からの少しのギザギザを直す",
+                ],
+            ),
+        ] {
+            let cands: Vec<String> = cands.into_iter().map(String::from).collect();
+            for c in &cands {
+                eprintln!("{c}\t{:?}", dict_agreement_score(&store, reading, c));
+            }
+            let out = promote_dict_agreeing(&store, reading, cands, 12, 24.0);
+            eprintln!("=> {}", out[0]);
+            assert!(out[0].contains("のギザギザ"), "{}", out[0]);
+        }
+    }
+
+    /// 実際に確定された文（読み\t表記）で減点が出ないこと＝誤判定の洗い出し。
+    /// `RAKUKAN_PAIRS` に「読み<TAB>確定表記」を 1 行 1 件で並べたファイルを渡す
+    /// （rakukan.log の LiveConv 確定と直前の preview の読みから作れる）。
+    #[test]
+    #[ignore]
+    fn probe_real_committed_pairs() {
+        let store = real_store();
+        let Ok(pairs_path) = std::env::var("RAKUKAN_PAIRS") else {
+            eprintln!("RAKUKAN_PAIRS is not set; skipped");
+            return;
+        };
+        let text = std::fs::read_to_string(pairs_path).unwrap();
+        let (mut n, mut hits) = (0usize, 0usize);
+        let t0 = std::time::Instant::now();
+        for line in text.lines() {
+            let Some((reading, surface)) = line.split_once('\t') else { continue };
+            n += 1;
+            let Some(runs) = align(reading, surface) else { continue };
+            let r: Vec<char> = reading.chars().collect();
+            let mut pos = 0usize;
+            for (idx, run) in runs.iter().enumerate() {
+                let len = run.reading.chars().count();
+                pos += len;
+                if run.kind != RunKind::Kanji {
+                    continue;
+                }
+                let ambiguous = runs
+                    .get(idx + 1)
+                    .and_then(|next| anchor_text(next.kind, &next.surface))
+                    .map(|a| {
+                        let needle: Vec<char> = a.chars().collect();
+                        find_chars(&r, pos + 1, &needle).is_some()
+                    })
+                    .unwrap_or(false);
+                let short = len < run.surface.chars().count()
+                    && run.surface.chars().all(is_kanji)
+                    && !ambiguous;
+                if len < run.surface.chars().count() && !short {
+                    continue;
+                }
+                let misread = !short
+                    && len >= MIN_RUN_READING_CHARS
+                    && run_weight(&store, &run.reading, &run.surface).is_none()
+                    && misread_penalty(&store, &run.reading, &run.surface, r.get(pos).copied())
+                        .is_some();
+                if short || misread {
+                    hits += 1;
+                    eprintln!(
+                        "HIT\t{}\t{reading}\t{surface}\t{}={}",
+                        if short { "short" } else { "misread" },
+                        run.surface,
+                        run.reading
+                    );
+                }
+            }
+        }
+        eprintln!("pairs={n} hits={hits} elapsed={:?}", t0.elapsed());
     }
 }
